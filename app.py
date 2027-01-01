@@ -133,7 +133,7 @@ function showHistory(open){
   if(open)renderHistory();
 }
 function showWelcome(){
-  chatEl.innerHTML='<div class="welcome" id="welcome"><div class="orb">✧</div><h1>Hello! I\\'m <span>Adora</span></h1><h2>Your Smart AI Assistant</h2><p>Ask me anything — I\\'m here to help.</p><div class="chips"><button class="chip" data-prompt="Help me learn something new">✦ Learn</button><button class="chip" data-prompt="Give me ideas for my project">⌕ Explore</button><button class="chip" data-prompt="Help me write some Python code">⌘ Code</button></div></div>';
+  chatEl.innerHTML='<div class="welcome" id="welcome"><div class="orb">✧</div><h1>Hello! I am <span>Adora</span></h1><h2>Your Smart AI Assistant</h2><p>Ask me anything — I am here to help.</p><div class="chips"><button class="chip" data-prompt="Help me learn something new">✦ Learn</button><button class="chip" data-prompt="Give me ideas for my project">⌕ Explore</button><button class="chip" data-prompt="Help me write some Python code">⌘ Code</button></div></div>';
   bindPromptButtons();
 }
 function addMessage(text,role){
