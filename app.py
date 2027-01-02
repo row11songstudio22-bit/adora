@@ -1,4 +1,10 @@
+import base64
+import io
 import os
+import time
+import wave
+from collections import defaultdict, deque
+
 import requests
 from flask import Flask, Response, jsonify, request
 
@@ -7,6 +13,8 @@ app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts").strip()
+TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Leda").strip()
 
 HTML = r"""<!doctype html>
 <html lang="en">
@@ -77,6 +85,11 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;width:min(920px,100%
 .backdrop.show{opacity:1;pointer-events:auto}
 #fx{position:fixed;inset:0;z-index:40;width:100%;height:100%;background:var(--bg);transition:opacity .7s,transform .7s}
 #fx.out{opacity:0;transform:scale(1.12);pointer-events:none}
+.vbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:6px 4px 0;font-size:11px;color:var(--muted)}
+.vbar .btn,.vbar select{padding:6px 9px;font-size:11px}
+.vbar select{background:#17263c;color:var(--text);border:1px solid var(--line);border-radius:10px}
+.vbar label{display:flex;align-items:center;gap:4px}
+.vbar input{width:72px;accent-color:var(--mint)}
 @keyframes blink{46%,50%{transform:scaleY(1)}48%{transform:scaleY(.15)}}
 @keyframes orbit{to{transform:rotate(360deg)}}
 @keyframes float{50%{transform:translateY(-9px);box-shadow:0 0 55px #53e4d055}}
@@ -106,6 +119,13 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;width:min(920px,100%
       <button class="mic" id="micBtn" type="button" aria-label="Start voice typing"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3M9 22h6"/></svg></button>
       <button class="btn primary" id="send">Send</button>
     </div>
+    <div class="vbar">
+      <button class="btn" id="voiceToggle" type="button" aria-pressed="false">🔇 Voice Off</button>
+      <button class="btn" id="stopBtn" type="button">◼ Stop</button>
+      <select id="engine" aria-label="Voice type"><option value="ai">Cute AI voice</option><option value="browser">Phone voice</option></select>
+      <label>Speed <input id="rate" type="range" min="0.7" max="1.4" step="0.05"></label>
+      <label>Volume <input id="volume" type="range" min="0" max="1" step="0.05"></label>
+    </div>
     <div id="status" aria-live="polite">Tap the glowing mic to dictate your message.</div>
     <div class="hint">Adora can make mistakes. Check important information.</div>
   </div>
@@ -131,36 +151,107 @@ const currentChat=()=>chats.find(c=>c.id===currentId);
 const scrollDown=()=>messagesEl.scrollTo({top:messagesEl.scrollHeight,behavior:"smooth"});
 function resize(){promptEl.style.height="44px";promptEl.style.height=Math.min(promptEl.scrollHeight,135)+"px";}
 
-/* Listen: long replies are read in small pieces so the browser does not cut them off */
+/* Voice: AI voice from our server, phone voice as fallback. Only one thing speaks at a time. */
 const canSpeak="speechSynthesis" in window;
-let speakingBtn=null,speechRun=0;
+const settings={auto:false,engine:"ai",rate:1,volume:1};
+try{Object.assign(settings,JSON.parse(localStorage.getItem("adora_voice")||"{}"));}catch(_){}
+const player=new Audio();
+const SILENT="data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YQIAAAAAAA==";
+let speakingBtn=null,speechRun=0,abortTts=null,unlocked=false;
+function saveVoice(){try{localStorage.setItem("adora_voice",JSON.stringify(settings));}catch(_){}}
+/* Phones allow sound only after a tap, so the player is primed during one */
+function unlockAudio(){
+  if(unlocked)return;
+  unlocked=true;player.src=SILENT;player.play().catch(()=>{unlocked=false;});
+}
 function stopSpeaking(){
   speechRun++;
+  if(abortTts)abortTts.abort();
+  abortTts=null;
+  player.onended=player.onerror=null;player.pause();
   if(canSpeak)speechSynthesis.cancel();
   if(speakingBtn)speakingBtn.textContent="▶ Listen";
   speakingBtn=null;
 }
-function speakReply(text,button){
-  if(!canSpeak){setStatus("Speech playback is not supported in this browser.");return;}
-  stopSpeaking();stopVoice();
-  const clean=text.replace(/```[\s\S]*?```/g," code block. ").replace(/[*_#`>|]/g,"");
-  const parts=clean.match(/[^.!?।\n]{1,180}[.!?।\n]?/g)||[];
-  if(!parts.length)return;
-  const lang=/[\u0900-\u097F]/.test(clean)?"hi-IN":"en-IN";
-  const voice=speechSynthesis.getVoices().find(v=>v.lang.replace("_","-")===lang);
-  const run=speechRun;
-  speakingBtn=button;button.textContent="◼ Stop";
+function moodOf(text){
+  if(/sorry|unfortunately|\bsad\b|दुख|अफ़सोस|माफ़|😢|😔/i.test(text))return "sad";
+  if(/congrat|awesome|amazing|great news|बधाई|शानदार|🎉|🥳/i.test(text))return "excited";
+  return "happy";
+}
+function pieces(text,max){
+  const out=[];let cur="";
+  for(const word of text.split(/(\s+)/)){
+    if((cur+word).length>max&&cur.trim()){out.push(cur.trim());cur="";}
+    cur+=word;
+    if(cur.length>max*.6&&/[.!?।]$/.test(word)){out.push(cur.trim());cur="";}
+  }
+  if(cur.trim())out.push(cur.trim());
+  return out;
+}
+function speakPhone(text,run){
+  if(!canSpeak){stopSpeaking();setStatus("Speech is not supported in this browser.");return;}
+  const parts=pieces(text,180),mood=moodOf(text);
+  const lang=/[\u0900-\u097F]/.test(text)?"hi-IN":"en-IN";
+  const voices=speechSynthesis.getVoices().filter(v=>v.lang.replace("_","-")===lang);
+  const voice=voices.find(v=>/female|swara|heera|neerja/i.test(v.name))||voices[0];
   const next=i=>{
     if(run!==speechRun)return;
     if(i>=parts.length){stopSpeaking();return;}
     const u=new SpeechSynthesisUtterance(parts[i]);
     u.lang=lang;if(voice)u.voice=voice;
+    u.rate=settings.rate*(mood==="sad"?.92:1);u.volume=settings.volume;
+    u.pitch=mood==="sad"?1:mood==="excited"?1.3:1.18;
     u.onend=()=>next(i+1);
-    u.onerror=()=>{if(run===speechRun){stopSpeaking();setStatus("Could not play this reply.");}};
+    u.onerror=()=>{if(run===speechRun){stopSpeaking();setStatus("Could not play. Tap Listen again.");}};
     speechSynthesis.speak(u);
   };
   next(0);
 }
+async function speakAI(text,run){
+  const parts=pieces(text,900),mood=moodOf(text);
+  for(let i=0;i<parts.length;i++){
+    try{
+      abortTts=new AbortController();
+      setStatus("Preparing voice…");
+      const res=await fetch("/tts",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:parts[i],emotion:mood}),signal:abortTts.signal});
+      if(!res.ok)throw new Error("tts");
+      const url=URL.createObjectURL(await res.blob());
+      if(run!==speechRun){URL.revokeObjectURL(url);return;}
+      try{
+        await new Promise((done,fail)=>{
+          player.onended=done;player.onerror=fail;
+          player.src=url;player.volume=settings.volume;
+          player.defaultPlaybackRate=player.playbackRate=settings.rate;
+          player.play().then(()=>setStatus("Speaking…"),fail);
+        });
+      }finally{URL.revokeObjectURL(url);}
+      if(run!==speechRun)return;
+    }catch(_){
+      if(run!==speechRun)return;
+      setStatus("AI voice is unavailable right now, using the phone voice.");
+      speakPhone(parts.slice(i).join(" "),run);return;
+    }
+  }
+  stopSpeaking();setStatus("");
+}
+function speakReply(text,button){
+  stopSpeaking();stopVoice();
+  const clean=text.replace(/```[\s\S]*?```/g," code block. ").replace(/https?:\/\/\S+/g," link ").replace(/[*_#`>|]/g,"").trim();
+  if(!clean)return;
+  speakingBtn=button;button.textContent="◼ Stop";
+  if(settings.engine==="ai")speakAI(clean,speechRun);else speakPhone(clean,speechRun);
+}
+function showVoice(){
+  $("voiceToggle").textContent=settings.auto?"🔊 Voice On":"🔇 Voice Off";
+  $("voiceToggle").setAttribute("aria-pressed",String(settings.auto));
+}
+$("engine").value=settings.engine;$("rate").value=settings.rate;$("volume").value=settings.volume;showVoice();
+$("voiceToggle").onclick=()=>{settings.auto=!settings.auto;if(settings.auto)unlockAudio();else stopSpeaking();saveVoice();showVoice();};
+$("stopBtn").onclick=()=>{stopSpeaking();setStatus("");};
+$("engine").onchange=e=>{stopSpeaking();settings.engine=e.target.value;saveVoice();};
+for(const key of ["rate","volume"])$(key).oninput=e=>{
+  settings[key]=Number(e.target.value);player.volume=settings.volume;player.playbackRate=settings.rate;saveVoice();
+};
 
 /* Voice typing: one phrase per session, restarted until the mic is tapped again (avoids repeated words on Android) */
 const Recognition=window.SpeechRecognition||window.webkitSpeechRecognition;
@@ -213,7 +304,7 @@ function addBubble(role,text){
   wrap.appendChild(bubble);
   if(role==="assistant"){
     const b=document.createElement("button");b.className="tool";b.type="button";b.textContent="▶ Listen";
-    b.onclick=()=>speakingBtn===b?stopSpeaking():speakReply(text,b);
+    b.onclick=()=>{if(speakingBtn===b){stopSpeaking();setStatus("");}else{unlockAudio();speakReply(text,b);}};
     wrap.appendChild(b);
   }
   messagesEl.appendChild(wrap);scrollDown();
@@ -255,7 +346,7 @@ function renderHistory(){
 async function sendMessage(){
   const text=promptEl.value.trim();
   if(!text||busy)return;
-  stopVoice();stopSpeaking();
+  stopVoice();stopSpeaking();if(settings.auto)unlockAudio();
   busy=true;sendBtn.disabled=true;promptEl.value="";resize();
   let chat=currentChat();
   if(!chat){chat={id:Date.now().toString(),title:text.slice(0,48),items:[]};chats.push(chat);currentId=chat.id;messagesEl.innerHTML="";}
@@ -272,7 +363,8 @@ async function sendMessage(){
     chat.items.push({role:"assistant",text:answer});saveChats();
   }catch(err){failed="Sorry, I could not connect: "+err.message;}
   pendingId=null;busy=false;sendBtn.disabled=false;
-  if(currentId===chat.id){const t=$("typing");if(t)t.remove();addBubble("assistant",answer||failed);}
+  if(currentId===chat.id){const t=$("typing");if(t)t.remove();const bubble=addBubble("assistant",answer||failed);
+    if(answer&&settings.auto&&!wantVoice)speakReply(answer,bubble.querySelector(".tool"));}
 }
 
 sendBtn.onclick=sendMessage;
@@ -343,6 +435,71 @@ def home():
 @app.get("/healthz")
 def healthz():
     return jsonify(status="ok", model=GEMINI_MODEL)
+
+
+STYLES = {
+    "happy": "warm, cute, cheerful and conversational",
+    "excited": "bright, playful and excited",
+    "sad": "soft, gentle and caring",
+}
+tts_hits = defaultdict(deque)
+
+
+def to_wav(audio):
+    """Gemini may return WAV or raw 24 kHz 16-bit mono PCM."""
+    if audio[:4] == b"RIFF":
+        return audio
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(24000)
+        wav.writeframes(audio)
+    return out.getvalue()
+
+
+@app.post("/tts")
+def tts():
+    if not GEMINI_API_KEY:
+        return jsonify(error="Voice is not configured."), 503
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+        return jsonify(error="Text is required."), 400
+    text = data["text"].strip()
+    if not text or len(text) > 1200:
+        return jsonify(error="Text must be 1 to 1200 characters."), 400
+
+    hits = tts_hits[request.remote_addr]
+    now = time.monotonic()
+    while hits and now - hits[0] > 60:
+        hits.popleft()
+    if len(hits) >= 20:
+        return jsonify(error="Too many voice requests. Wait a minute."), 429
+    hits.append(now)
+
+    style = STYLES.get(str(data.get("emotion")), STYLES["happy"])
+    try:
+        response = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{TTS_MODEL}:generateContent",
+            headers={"x-goog-api-key": GEMINI_API_KEY},
+            json={
+                "contents": [{"role": "user", "parts": [{"text": text, "speechMetadata": {"style": style}}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": TTS_VOICE}}},
+                },
+            },
+            timeout=45,
+        )
+        if not response.ok:
+            app.logger.warning("TTS failed: %s %s", response.status_code, response.text[:300])
+            return jsonify(error="Voice service failed."), 502
+        part = response.json()["candidates"][0]["content"]["parts"][0]
+        audio = base64.b64decode(part["inlineData"]["data"])
+        return Response(to_wav(audio), mimetype="audio/wav")
+    except (requests.RequestException, KeyError, IndexError, TypeError, ValueError):
+        app.logger.exception("TTS request failed")
+        return jsonify(error="Voice service failed."), 502
 
 
 @app.post("/chat")
